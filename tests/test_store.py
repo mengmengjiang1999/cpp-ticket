@@ -99,3 +99,16 @@ def test_load_login_export_rejects_wrong_schema(tmp_path):
     path.write_text(json.dumps({"schema": "other"}), encoding="utf-8")
     with pytest.raises(ValueError):
         load_login_export(path)
+
+
+def test_credential_store_can_use_alternate_file(tmp_path):
+    main = CredentialStore(tmp_path / "data")
+    query = CredentialStore(
+        tmp_path / "data",
+        credentials_filename="query_credentials.json",
+    )
+    main.save(Credentials(token="main", cookies={"token": "main", "JSESSIONID": "a"}))
+    query.save(Credentials(token="query", cookies={"token": "query", "JSESSIONID": "b"}))
+    assert main.load().token == "main"
+    assert query.load().token == "query"
+    assert main.credentials_path != query.credentials_path

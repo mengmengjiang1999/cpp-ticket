@@ -6,6 +6,7 @@ import time
 from cpp_ticket.coordinator import TaskCoordinator
 from cpp_ticket.exceptions import (
     CppApiError,
+    CppAuthError,
     CppChallengeError,
     CppExistingOrderError,
     CppNetworkError,
@@ -64,6 +65,7 @@ class FakeClient:
         self.unpaid_orders = list(unpaid_orders or [])
         self.pay_again_receipt: OrderReceipt | None = None
         self.pay_again_calls: list[dict] = []
+        self.ticket_calls = 0
         self.receipt = receipt or OrderReceipt(
             channel="wechat", order_id=1001, order_code="weixin://pay/test"
         )
@@ -76,6 +78,7 @@ class FakeClient:
         return time.time()
 
     def get_ticket_data(self, event_id: int) -> TicketData:
+        self.ticket_calls += 1
         if self.ticket_side_effects:
             effect = self.ticket_side_effects.pop(0)
             if isinstance(effect, BaseException):
@@ -133,7 +136,14 @@ def run_config(**overrides) -> RunConfig:
     return RunConfig(**payload)
 
 
-def run_ticket(client: FakeClient, config: RunConfig, tmp_path, logs=None, coordinator=None):
+def run_ticket(
+    client: FakeClient,
+    config: RunConfig,
+    tmp_path,
+    logs=None,
+    coordinator=None,
+    query_client=None,
+):
     logs = logs if logs is not None else []
     runner = TicketRunner(
         config,
@@ -142,6 +152,7 @@ def run_ticket(client: FakeClient, config: RunConfig, tmp_path, logs=None, coord
         log=logs.append,
         stop_event=threading.Event(),
         coordinator=coordinator,
+        query_client=query_client,
     )
     return runner.run(), logs
 
@@ -465,3 +476,69 @@ def test_auto_open_payment_opens_url(tmp_path, monkeypatch):
     )
     assert result.success is True
     assert opened == ["https://pay.example/auto"]
+
+
+def test_query_client_handles_restock_polling(tmp_path):
+    purchase = FakeClient(tickets=[make_ticket(remainderNum=0)])
+    query = FakeClient(tickets=[make_ticket(remainderNum=1)])
+    result, logs = run_ticket(
+        purchase,
+        run_config(submit_at_start=False),
+        tmp_path,
+        query_client=query,
+    )
+    assert result.success is True
+    assert purchase.ticket_calls == 1
+    assert purchase.attempts == 1
+    assert query.ticket_calls >= 1
+    assert query.attempts == 0
+    assert any("余票查询账号" in line for line in logs)
+
+
+def test_query_account_auth_error_is_reported(tmp_path):
+    purchase = FakeClient(tickets=[make_ticket(remainderNum=0)])
+    query = FakeClient(ticket_side_effects=[CppAuthError("登录态已失效，请重新登录")])
+    result, _ = run_ticket(
+        purchase,
+        run_config(submit_at_start=False),
+        tmp_path,
+        query_client=query,
+    )
+    assert result.success is False
+    assert result.state == "failed"
+    assert "余票查询账号登录已失效" in result.message
+
+
+def test_manager_start_uses_query_client(tmp_path):
+    manager = RunManager(CredentialStore(tmp_path))
+    purchase = FakeClient(tickets=[make_ticket(remainderNum=0)])
+    query = FakeClient(tickets=[make_ticket(remainderNum=1)])
+    manager.start(
+        run_config(submit_at_start=False),
+        purchase,
+        query_client=query,
+    )
+    deadline = time.monotonic() + 3
+    while manager.is_running and time.monotonic() < deadline:
+        time.sleep(0.02)
+    snapshot = manager.snapshot()
+    assert snapshot.state == "success"
+    assert query.ticket_calls >= 1
+
+
+def test_manager_start_many_accepts_query_clients(tmp_path):
+    manager = RunManager(CredentialStore(tmp_path))
+    purchase = FakeClient(tickets=[make_ticket(remainderNum=0)])
+    query = FakeClient(tickets=[make_ticket(remainderNum=1)])
+    manager.start_many(
+        [run_config(submit_at_start=False)],
+        Credentials(token="t", cookies={"token": "t", "JSESSIONID": "s"}),
+        clients=[purchase],
+        query_clients=[query],
+    )
+    deadline = time.monotonic() + 3
+    while manager.is_running and time.monotonic() < deadline:
+        time.sleep(0.02)
+    snapshot = manager.snapshot()
+    assert snapshot.state == "success"
+    assert query.ticket_calls >= 1

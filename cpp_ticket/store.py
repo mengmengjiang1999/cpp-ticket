@@ -86,9 +86,14 @@ def _load_json(path: Path) -> dict[str, Any]:
 class CredentialStore:
     """Store login state and last-used UI settings in the user's data dir."""
 
-    def __init__(self, root: Path | str | None = None) -> None:
+    def __init__(
+        self,
+        root: Path | str | None = None,
+        *,
+        credentials_filename: str = "credentials.json",
+    ) -> None:
         self.root = Path(root).expanduser().resolve() if root else data_dir()
-        self.credentials_path = self.root / "credentials.json"
+        self.credentials_path = self.root / credentials_filename
         self.settings_path = self.root / "settings.json"
         self.pay_dir = self.root / "pay"
 

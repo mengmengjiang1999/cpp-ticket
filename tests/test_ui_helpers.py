@@ -295,6 +295,12 @@ def test_start_queue_overrides_cap_and_passes_notifier(tmp_path, monkeypatch):
     from cpp_ticket.store import CredentialStore
 
     monkeypatch.setattr(ticker, "STORE", CredentialStore(tmp_path))
+    query_store = CredentialStore(
+        tmp_path,
+        credentials_filename="query_credentials.json",
+    )
+    query_store.save(Credentials(token="q", cookies={"token": "q", "JSESSIONID": "q"}))
+    monkeypatch.setattr(ticker, "QUERY_STORE", query_store)
     monkeypatch.setattr(
         ticker,
         "_load_credentials",
@@ -308,9 +314,17 @@ def test_start_queue_overrides_cap_and_passes_notifier(tmp_path, monkeypatch):
             self.configs = []
             self.notifier = None
 
-        def start_many(self, configs, credentials, *, notifier=None):
+        def start_many(
+            self,
+            configs,
+            credentials,
+            *,
+            query_credentials=None,
+            notifier=None,
+        ):
             self.configs = configs
             self.credentials = credentials
+            self.query_credentials = query_credentials
             self.notifier = notifier
 
     runner = FakeRunner()
@@ -335,6 +349,8 @@ def test_start_queue_overrides_cap_and_passes_notifier(tmp_path, monkeypatch):
     assert "已启动" in message
     assert len(runner.configs) == 1
     assert runner.configs[0].max_tickets == 2
+    assert runner.query_credentials is not None
+    assert runner.query_credentials.token == "q"
     assert runner.notifier.enabled is True
     assert runner.notifier.serverchan_key == "sct"
     assert runner.notifier.webhook_url == "https://example.com/hook"
@@ -346,6 +362,12 @@ def test_on_start_passes_phase_and_notifier(tmp_path, monkeypatch):
     from cpp_ticket.store import CredentialStore
 
     monkeypatch.setattr(ticker, "STORE", CredentialStore(tmp_path))
+    query_store = CredentialStore(
+        tmp_path,
+        credentials_filename="query_credentials.json",
+    )
+    query_store.save(Credentials(token="q", cookies={"token": "q", "JSESSIONID": "q"}))
+    monkeypatch.setattr(ticker, "QUERY_STORE", query_store)
     monkeypatch.setattr(
         ticker,
         "_load_credentials",
@@ -356,9 +378,10 @@ def test_on_start_passes_phase_and_notifier(tmp_path, monkeypatch):
     class FakeRunner:
         is_running = False
 
-        def start(self, config, client, *, notifier=None):
+        def start(self, config, client, *, query_client=None, notifier=None):
             self.config = config
             self.client = client
+            self.query_client = query_client
             self.notifier = notifier
 
     runner = FakeRunner()
@@ -403,6 +426,8 @@ def test_on_start_passes_phase_and_notifier(tmp_path, monkeypatch):
     assert runner.config.auto_switch_to_camping is False
     assert runner.config.max_tickets == 1
     assert runner.config.auto_open_payment is True
+    assert runner.query_client is not None
+    assert runner.query_client.credentials.token == "q"
     assert runner.notifier.enabled is True
     assert runner.notifier.serverchan_key == "sct"
 
@@ -430,3 +455,56 @@ def test_task_panel_lists_multiple_tasks():
     assert "COMICUP 33" in html
     assert "DAY1 普通票" in html
     assert "已停止" in html
+
+
+def test_query_account_html_fallback_and_same_account_warning(tmp_path, monkeypatch):
+    from app_cmd import ticker
+    from cpp_ticket.models import Credentials
+    from cpp_ticket.store import CredentialStore
+
+    main_store = CredentialStore(tmp_path)
+    query_store = CredentialStore(
+        tmp_path,
+        credentials_filename="query_credentials.json",
+    )
+    monkeypatch.setattr(ticker, "STORE", main_store)
+    monkeypatch.setattr(ticker, "QUERY_STORE", query_store)
+    assert "未配置独立的余票查询账号" in ticker._query_account_html()
+    credentials = Credentials(
+        token="q",
+        cookies={"token": "q", "JSESSIONID": "x"},
+        account="13800000000",
+        nickname="查询号",
+    )
+    main_store.save(credentials)
+    query_store.save(credentials)
+    html = ticker._query_account_html()
+    assert "查询号" in html
+    assert "相同" in html
+
+
+def test_query_import_cookie_saves_to_query_store(tmp_path, monkeypatch):
+    from app_cmd import ticker
+    from cpp_ticket.models import Credentials
+    from cpp_ticket.store import CredentialStore
+
+    query_store = CredentialStore(
+        tmp_path,
+        credentials_filename="query_credentials.json",
+    )
+    monkeypatch.setattr(ticker, "QUERY_STORE", query_store)
+    monkeypatch.setattr(
+        ticker.CppClient,
+        "verify_cookies",
+        lambda self, cookies: Credentials(
+            token="q",
+            cookies={"token": "q", "JSESSIONID": "x"},
+            account="13800000000",
+            nickname="查询号",
+        ),
+    )
+    html, feedback, field = ticker._query_import_cookie("token=q; JSESSIONID=x")
+    assert "查询号" in html
+    assert "校验通过" in feedback
+    assert field["value"] == ""
+    assert query_store.load().token == "q"

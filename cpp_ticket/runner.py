@@ -107,9 +107,12 @@ class TicketRunner:
         log: Callable[[str], None],
         stop_event: threading.Event,
         coordinator: TaskCoordinator | None = None,
+        query_client: CppClient | None = None,
     ) -> None:
         self.config = config.normalized()
         self.client = client
+        self._query_client = query_client or client
+        self._separate_query = query_client is not None and query_client is not client
         self.store = store
         self._log = log
         self._stop = stop_event
@@ -274,6 +277,17 @@ class TicketRunner:
         if self.client.credentials.account_status == 2:
             raise CppChallengeError("该账号尚未完成答题，无法购票")
         self._log(self.client.credentials.safe_summary())
+        if self._separate_query:
+            if not self._query_client.credentials.is_logged_in:
+                raise CppAuthError("余票查询账号尚未登录，请重新导入查询账号 Cookie")
+            query_name = (
+                self._query_client.credentials.nickname
+                or self._query_client.credentials.account
+                or "独立账号"
+            )
+            self._log(f"余票查询账号：{query_name}（仅查询，不参与下单）")
+        else:
+            self._log("余票查询：使用下单账号（未配置独立查询账号）")
 
         self._log(f"加载活动 {config.event_id} 的票档")
         ticket_data = self.client.get_ticket_data(config.event_id)
@@ -509,9 +523,21 @@ class TicketRunner:
             if self._stop.wait(wait):
                 return True
 
+    def _query_ticket_data(self):
+        try:
+            return self._query_client.get_ticket_data(self.config.event_id)
+        except CppAuthError as exc:
+            if self._separate_query:
+                raise CppAuthError(f"余票查询账号登录已失效：{exc}") from exc
+            raise
+        except CppChallengeError as exc:
+            if self._separate_query:
+                raise CppChallengeError(f"余票查询账号需要人工校验：{exc}") from exc
+            raise
+
     def _refresh_ticket_data(self) -> TicketType | None:
         try:
-            data = self.client.get_ticket_data(self.config.event_id)
+            data = self._query_ticket_data()
         except (CppAuthError, CppChallengeError):
             raise
         except CppError as exc:
@@ -542,7 +568,7 @@ class TicketRunner:
 
     def _poll_camping(self) -> bool:
         try:
-            data = self.client.get_ticket_data(self.config.event_id)
+            data = self._query_ticket_data()
         except (CppAuthError, CppChallengeError):
             raise
         except CppError as exc:
@@ -772,17 +798,24 @@ class RunManager:
         config: RunConfig,
         client: CppClient,
         *,
+        query_client: CppClient | None = None,
         notifier: NotifierConfig | None = None,
     ) -> None:
-        self._start_tasks([(config.normalized(), client)], config.max_tickets, notifier)
+        self._start_tasks(
+            [(config.normalized(), client, query_client)],
+            config.max_tickets,
+            notifier,
+        )
 
     def start_many(
         self,
         configs: list[RunConfig],
         credentials: Credentials,
         *,
+        query_credentials: Credentials | None = None,
         notifier: NotifierConfig | None = None,
         clients: list[CppClient] | None = None,
+        query_clients: list[CppClient | None] | None = None,
     ) -> None:
         if not configs:
             raise RuntimeError("任务队列为空")
@@ -791,15 +824,34 @@ class RunManager:
         task_clients = clients or [CppClient(credentials) for _ in normalized]
         if len(task_clients) != len(normalized):
             raise RuntimeError("客户端数量与任务数量不一致")
+        if query_clients is None:
+            if query_credentials is not None and query_credentials.is_logged_in:
+                task_query_clients: list[CppClient | None] = [
+                    CppClient(query_credentials) for _ in normalized
+                ]
+            else:
+                task_query_clients = [None for _ in normalized]
+        else:
+            task_query_clients = list(query_clients)
+        if len(task_query_clients) != len(normalized):
+            raise RuntimeError("查询客户端数量与任务数量不一致")
         self._start_tasks(
-            list(zip(normalized, task_clients, strict=True)),
+            [
+                (config, client, query_client)
+                for config, client, query_client in zip(
+                    normalized,
+                    task_clients,
+                    task_query_clients,
+                    strict=True,
+                )
+            ],
             max_tickets,
             notifier,
         )
 
     def _start_tasks(
         self,
-        tasks: list[tuple[RunConfig, CppClient]],
+        tasks: list[tuple[RunConfig, CppClient, CppClient | None]],
         max_tickets: int,
         notifier: NotifierConfig | None = None,
     ) -> None:
@@ -810,16 +862,16 @@ class RunManager:
             self._logs.clear()
             self._result = None
             self._results = [None] * len(tasks)
-            self._configs = [config for config, _ in tasks]
+            self._configs = [config for config, _, _ in tasks]
             self._stop_event = threading.Event()
             self._coordinator = TaskCoordinator(max_tickets=max_tickets)
             self._notifier = notifier
             self._threads = []
 
-        for index, (config, client) in enumerate(tasks):
+        for index, (config, client, query_client) in enumerate(tasks):
             thread = threading.Thread(
                 target=self._run_one,
-                args=(index, config, client),
+                args=(index, config, client, query_client),
                 name=f"cpp-ticket-runner-{index + 1}",
                 daemon=True,
             )
@@ -831,7 +883,13 @@ class RunManager:
         self._stop_event.set()
         self.log("收到停止请求；若下单请求已发出，将等待该请求返回")
 
-    def _run_one(self, index: int, config: RunConfig, client: CppClient) -> None:
+    def _run_one(
+        self,
+        index: int,
+        config: RunConfig,
+        client: CppClient,
+        query_client: CppClient | None,
+    ) -> None:
         runner = TicketRunner(
             config,
             client,
@@ -839,6 +897,7 @@ class RunManager:
             log=self.log,
             stop_event=self._stop_event,
             coordinator=self._coordinator,
+            query_client=query_client,
         )
         result = runner.run()
         with self._lock:

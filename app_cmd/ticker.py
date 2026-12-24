@@ -55,6 +55,7 @@ from cpp_ticket.store import (
 from util.paths import resource_path
 
 STORE = CredentialStore()
+QUERY_STORE = CredentialStore(credentials_filename="query_credentials.json")
 RUNNER = RunManager(STORE)
 
 
@@ -116,6 +117,40 @@ def _account_html() -> str:
         f"✅ 已登录：<strong>{name}</strong> · {account}"
         f'<span style="color:#4b5563"> · {verified}</span>'
         f"{status}"
+        "</div>"
+    )
+
+
+def _query_account_html() -> str:
+    credentials = QUERY_STORE.load()
+    if not credentials.is_logged_in:
+        return (
+            '<div class="cpp-account-card cpp-account-card--empty">'
+            "未配置独立的余票查询账号：将使用下单账号查询余票。"
+            "配置一个只负责查询的账号，可以大幅减少下单账号的轮询请求。"
+            "</div>"
+        )
+    main = STORE.load()
+    name = _e(credentials.nickname or "查询账号")
+    account = _e(_mask_account(credentials.account))
+    warnings: list[str] = []
+    if credentials.account_status == 2:
+        warnings.append("该查询账号还未完成答题，可能无法正常查看活动票档。")
+    if (
+        main.is_logged_in
+        and credentials.account
+        and main.account
+        and credentials.account == main.account
+    ):
+        warnings.append("查询账号与下单账号相同，无法减少下单账号的请求。")
+    warning_html = ""
+    if warnings:
+        warning_html = '<div class="cpp-account-warning">⚠️ ' + _e("；".join(warnings)) + "</div>"
+    return (
+        '<div class="cpp-account-card">'
+        f"🔎 余票查询账号：<strong>{name}</strong> · {account}"
+        '<span style="color:#4b5563"> · 仅查询，不参与下单</span>'
+        f"{warning_html}"
         "</div>"
     )
 
@@ -224,6 +259,16 @@ def _load_credentials() -> Credentials:
 
 def _client_from_store() -> CppClient:
     return CppClient(_load_credentials())
+
+
+def _query_credentials() -> Credentials | None:
+    credentials = QUERY_STORE.load()
+    return credentials if credentials.is_logged_in else None
+
+
+def _query_client_from_store() -> CppClient | None:
+    credentials = _query_credentials()
+    return CppClient(credentials) if credentials is not None else None
 
 
 def _login_error_text(exc: Exception) -> str:
@@ -367,6 +412,69 @@ def _import_login_file(file_path: Any) -> tuple[str, str]:
         credentials.nickname = str(login["nickname"])
     STORE.save(credentials)
     return _account_html(), "✅ 登录态文件校验通过并已恢复。建议用完后删除该文件。"
+
+
+# ---------------------------------------------------------------------------
+# callbacks: query-only account
+# ---------------------------------------------------------------------------
+def _query_login_password(account: str, password: str) -> tuple[str, str, Any]:
+    account = str(account or "").strip()
+    if not account or not password:
+        return _query_account_html(), "❌ 请输入查询账号和密码。", gr.update()
+    client = CppClient()
+    try:
+        credentials = client.login(account, password)
+    except Exception as exc:
+        return (
+            _query_account_html(),
+            f"❌ 查询账号登录失败：{_e(_login_error_text(exc))}",
+            gr.update(),
+        )
+    QUERY_STORE.save(credentials)
+    name = credentials.nickname or credentials.account or account
+    warning = " 该账号还未完成答题，可能看不到票档。" if credentials.account_status == 2 else ""
+    return (
+        _query_account_html(),
+        f"✅ 查询账号登录成功：**{_e(name)}**。{warning}",
+        gr.update(value=""),
+    )
+
+
+def _query_import_cookie(cookie_text: str) -> tuple[str, str, Any]:
+    cookies = extract_login_state(cookie_text)
+    if not cookies:
+        return (
+            _query_account_html(),
+            "❌ 没识别到查询账号 Cookie。请粘贴 `token=...; JSESSIONID=...` 或浏览器导出的 Cookie JSON。",
+            gr.update(),
+        )
+    if not cookies.get("token"):
+        return (
+            _query_account_html(),
+            "❌ 查询账号 Cookie 中缺少 `token`，请从对应账号的浏览器重新复制。",
+            gr.update(),
+        )
+    client = CppClient()
+    try:
+        credentials = client.verify_cookies(cookies)
+    except Exception as exc:
+        return (
+            _query_account_html(),
+            "❌ 查询账号 Cookie 校验失败："
+            f"{_e(_login_error_text(exc))}。请确认 Cookie 来自查询账号的当前登录会话。",
+            gr.update(),
+        )
+    QUERY_STORE.save(credentials)
+    return (
+        _query_account_html(),
+        "✅ 查询账号 Cookie 校验通过并已保存；它只会用于票档查询。",
+        gr.update(value=""),
+    )
+
+
+def _query_logout() -> tuple[str, str]:
+    QUERY_STORE.clear()
+    return _query_account_html(), "已清除查询账号；下次运行将回退为使用下单账号查询。"
 
 
 # ---------------------------------------------------------------------------
@@ -677,9 +785,7 @@ def _import_config(file_path: Any) -> tuple[Any, ...]:
         channel = "wechat"
     submit_at_start = bool(run.get("submit_at_start", True))
     fast_phase = float(
-        run.get("fast_phase_minutes")
-        if run.get("fast_phase_minutes") is not None
-        else 3.0
+        run.get("fast_phase_minutes") if run.get("fast_phase_minutes") is not None else 3.0
     )
     camping_interval = int(run.get("camping_interval_ms") or 1000)
     auto_switch = bool(run.get("auto_switch_to_camping", True))
@@ -929,7 +1035,8 @@ def _on_start(
     )
     try:
         client = _client_from_store()
-        RUNNER.start(config, client, notifier=notifier)
+        query_client = _query_client_from_store()
+        RUNNER.start(config, client, query_client=query_client, notifier=notifier)
     except Exception as exc:
         return f"❌ 启动失败：{_e(_login_error_text(exc))}"
 
@@ -1062,7 +1169,13 @@ def _start_queue(
             notify_telegram_chat,
             notify_webhook,
         )
-        RUNNER.start_many(configs, credentials, notifier=notifier)
+        query_credentials = _query_credentials()
+        RUNNER.start_many(
+            configs,
+            credentials,
+            query_credentials=query_credentials,
+            notifier=notifier,
+        )
     except Exception as exc:
         return f"❌ 启动队列失败：{_e(_login_error_text(exc))}"
     _update_settings(max_tickets=cap, notify=_notify_settings(notifier))
@@ -1259,6 +1372,8 @@ def _guide_markdown() -> str:
 1. **登录**：在「账号登录」使用账号密码或短信验证码登录；如果触发人机验证，可先在浏览器
    打开 [{LOGIN_URL}]({LOGIN_URL}) 登录，再从开发者工具复制 Cookie（至少包含
    `token` 和 `JSESSIONID`）导入。也可以在 APP 里登录后导出 Cookie。
+   - 可选：展开「余票查询账号」，用另一个账号登录或导入 Cookie。配置后开售前刷新、快刷
+     刷新和蹲余票轮询都走查询账号，下单账号只负责下单、查订单和支付；不配置就用下单账号。
 2. **加载活动**：在「活动与票档」粘贴 CPP 活动链接或活动 ID，点击「加载活动与票档」。
    支持形如 `https://cp.allcpp.cn/#/ticket/detail?event=7454` 或
    `https://www.allcpp.cn/allcpp/event/eventMain.do?eventMainId=7454` 的链接。
@@ -1297,6 +1412,7 @@ def _guide_markdown() -> str:
 - 如果下单请求发生网络中断或返回不确定结果，程序会停止重试，避免重复订单；请先到
   「我的票单 → 待付款」核实。
 - 登录态与配置只保存在本机：`{data_path}`。Cookie、token 等同于账号密码，请勿分享。
+  查询账号的 Cookie 单独保存在同一目录下，也只会用于查询票档。
 - 部分活动要求账号先完成答题、实名认证或在 APP 中添加购票人；这些步骤需在官方渠道完成。
 - 活动接口可能随平台更新而变化。
 
@@ -1434,6 +1550,47 @@ def ui_cmd(
                         "登录态文件包含 Cookie/token，等同于账号密码。仅限本人可信设备之间迁移，"
                         "勿分享；导入时会先向 AllCPP 校验。"
                     )
+                    with gr.Accordion("余票查询账号（可选，与下单账号分开）", open=False):
+                        gr.Markdown(
+                            "配置一个只负责查询余票的账号：开售前刷新、快刷刷新和蹲余票轮询都走它，"
+                            "下单、查订单和支付仍使用上面的下单账号。不配置时使用下单账号查询。"
+                        )
+                        query_account_html = gr.HTML(_query_account_html())
+                        with gr.Row():
+                            query_account = gr.Textbox(
+                                label="查询账号（手机号 / 邮箱 / 账号）",
+                                placeholder="用于查询票档的另一个账号",
+                                scale=2,
+                            )
+                            query_password = gr.Textbox(
+                                label="查询账号密码",
+                                type="password",
+                                placeholder="查询账号登录密码",
+                                scale=2,
+                            )
+                            query_login_button = gr.Button(
+                                "登录查询账号",
+                                variant="secondary",
+                            )
+                        query_feedback = gr.Markdown("")
+                        with gr.Accordion("导入查询账号 Cookie", open=False):
+                            gr.Markdown(
+                                "如查询账号只方便短信登录，可在另一个浏览器登录它后复制 "
+                                "`token=...; JSESSIONID=...`；该账号只用于查询票档。"
+                            )
+                            query_cookie_input = gr.Textbox(
+                                label="查询账号 Cookie 字符串",
+                                placeholder="token=...; JSESSIONID=...",
+                                lines=3,
+                            )
+                            query_import_cookie_button = gr.Button(
+                                "导入并校验查询账号 Cookie",
+                                variant="secondary",
+                            )
+                        query_logout_button = gr.Button(
+                            "清除查询账号",
+                            variant="secondary",
+                        )
 
             # ------------------------------------------------------------------
             with gr.Tab("活动与票档", id="event"):
@@ -1756,6 +1913,21 @@ def ui_cmd(
             inputs=[import_login_file],
             outputs=[account_html, login_file_feedback],
         )
+        query_login_button.click(
+            fn=_query_login_password,
+            inputs=[query_account, query_password],
+            outputs=[query_account_html, query_feedback, query_password],
+        )
+        query_import_cookie_button.click(
+            fn=_query_import_cookie,
+            inputs=[query_cookie_input],
+            outputs=[query_account_html, query_feedback, query_cookie_input],
+        )
+        query_logout_button.click(
+            fn=_query_logout,
+            inputs=None,
+            outputs=[query_account_html, query_feedback],
+        )
 
         load_button.click(
             fn=_load_event,
@@ -1979,6 +2151,12 @@ def ui_cmd(
             fn=_account_html,
             inputs=None,
             outputs=[account_html],
+            show_progress="hidden",
+        )
+        demo.load(
+            fn=_query_account_html,
+            inputs=None,
+            outputs=[query_account_html],
             show_progress="hidden",
         )
 
